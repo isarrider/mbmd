@@ -32,6 +32,7 @@ type Producer interface {
 // BlockProducer is implemented by producers whose devices can read several
 // consecutive registers in a single request. Operations are then combined into
 // blocks. If the device rejects a block, its operations are read on their own.
+// If it does not answer reads of that length, the blocks are shortened.
 type BlockProducer interface {
 	// MaxBlockLen returns the maximum number of registers read in one request
 	MaxBlockLen() uint16
