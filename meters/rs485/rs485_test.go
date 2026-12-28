@@ -135,21 +135,60 @@ func TestQueryResetsFailuresOnSuccess(t *testing.T) {
 }
 
 func TestQueryFailsOnTransientError(t *testing.T) {
-	for name, err := range map[string]error{
-		"timeout": errors.New("serial: timeout"),
-		"busy":    &modbus.Error{FunctionCode: 0x83, ExceptionCode: modbus.ExceptionCodeServerDeviceBusy},
-	} {
-		d := newTestDevice(newTestOp(VoltageL1, 1), newTestOp(VoltageL2, 2))
-		client := newTestClient(map[uint16]error{2: err})
+	d := newTestDevice(newTestOp(VoltageL1, 1), newTestOp(VoltageL2, 2))
+	client := newTestClient(map[uint16]error{
+		2: &modbus.Error{FunctionCode: 0x83, ExceptionCode: modbus.ExceptionCodeServerDeviceBusy},
+	})
 
-		// transient errors fail the query like before, so the handler retries
-		// and eventually marks the device offline
-		for i := 0; i < 2*maxOpFailures; i++ {
-			_, qerr := d.Query(client)
-			assert.Error(t, qerr, name)
-		}
-		assert.Empty(t, d.disabled, name)
+	// a busy device fails the query like before, so the handler retries
+	// and eventually marks the device offline
+	for range 2 * maxOpFailures {
+		_, err := d.Query(client)
+		assert.Error(t, err)
 	}
+	assert.Empty(t, d.disabled)
+}
+
+func TestQuerySkipsUnansweredRegister(t *testing.T) {
+	for name, noAnswer := range map[string]error{
+		"timeout": errors.New("serial: timeout"),
+		"gateway": &modbus.Error{FunctionCode: 0x83, ExceptionCode: modbus.ExceptionCodeGatewayTargetDeviceFailedToRespond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newTestDevice(newTestOp(VoltageL1, 1), newTestOp(VoltageL2, 2), newTestOp(VoltageL3, 3), newTestOp(CurrentL1, 4))
+			client := newTestClient(map[uint16]error{2: noAnswer, 3: noAnswer})
+
+			// both registers are skipped within the tries the handler makes, the
+			// others are still read
+			failed, res := queryUntilOK(t, d, client, maxBlockTimeouts)
+			assert.Equal(t, maxBlockTimeouts-1, failed)
+			assert.Equal(t, map[Measurement]float64{VoltageL1: 1, CurrentL1: 4}, values(res))
+			assert.Len(t, d.disabled, 2)
+			assert.Equal(t, maxBlockTimeouts, client.reads[2])
+			assert.Equal(t, maxBlockTimeouts, client.reads[3])
+
+			_, res = queryUntilOK(t, d, client, 1)
+			assert.Len(t, res, 2)
+			assert.Equal(t, maxBlockTimeouts, client.reads[2])
+		})
+	}
+}
+
+func TestQueryKeepsRegistersWhenOffline(t *testing.T) {
+	d := newTestDevice(newTestOp(VoltageL1, 1), newTestOp(VoltageL2, 2))
+	client := newTestClient(nil)
+
+	// the device goes off after the first register was read, so the query keeps
+	// failing on the second one
+	d.next = 1
+	d.plan = d.buildPlan()
+	client.errors[1] = errors.New("serial: timeout")
+	client.errors[2] = errors.New("serial: timeout")
+	for range 5 * maxBlockTimeouts {
+		_, err := d.Query(client)
+		assert.Error(t, err)
+	}
+	assert.Empty(t, d.disabled)
 }
 
 func TestQueryAllRegistersRejected(t *testing.T) {
@@ -293,6 +332,129 @@ func TestQueryRetriesBlockAfterTransientError(t *testing.T) {
 	assert.Empty(t, d.single)
 }
 
+// silentClient is a device that does not answer reads it cannot serve, instead
+// of rejecting them
+type silentClient struct {
+	*testClient
+	maxLen  uint16          // longest read that is answered
+	unknown map[uint16]bool // registers that are not answered
+	offline bool
+}
+
+func (c *silentClient) ReadHoldingRegisters(address, quantity uint16) ([]byte, error) {
+	silent := c.offline || quantity > c.maxLen
+	for reg := address; reg < address+quantity; reg++ {
+		silent = silent || c.unknown[reg]
+	}
+	if silent {
+		c.requests++
+		return nil, errors.New("serial: timeout")
+	}
+	return c.testClient.ReadHoldingRegisters(address, quantity)
+}
+
+// queryUntilOK queries like the handler does and returns the number of failed tries
+func queryUntilOK(t *testing.T, d *RS485, client modbus.Client, tries int) (failed int, res []MeasurementResult) {
+	t.Helper()
+	for ; failed < tries; failed++ {
+		res, err := d.Query(client)
+		if err == nil {
+			return failed, res
+		}
+	}
+	t.Fatalf("no successful query in %d tries", tries)
+	return failed, nil
+}
+
+func TestQueryShortensUnansweredBlocks(t *testing.T) {
+	// two blocks of 40 registers, the device answers up to 12
+	var ops []Operation
+	want := make(map[Measurement]float64)
+	for i := range uint16(80) {
+		iec, opcode := Measurement(i+1), i+100
+		if i >= 40 {
+			opcode += 100
+		}
+		ops = append(ops, newTestOp(iec, opcode))
+		want[iec] = float64(opcode)
+	}
+
+	d := newTestBlockDevice(40, 0, ops...)
+	client := &silentClient{testClient: newTestClient(nil), maxLen: 12}
+	assert.Len(t, d.buildPlan(), 2)
+
+	// solved within the tries the handler makes before the device goes offline
+	failed, res := queryUntilOK(t, d, client, maxBlockTimeouts)
+	assert.Equal(t, maxBlockTimeouts-1, failed)
+	assert.Equal(t, want, values(res))
+	assert.Equal(t, uint16(10), d.blockLimit)
+	assert.Empty(t, d.single)
+
+	// from now on 4 blocks of 10 registers each, for both ranges
+	client.requests = 0
+	_, res = queryUntilOK(t, d, client, 1)
+	assert.Equal(t, want, values(res))
+	assert.Equal(t, 8, client.requests)
+}
+
+func TestQuerySplitsUnansweredBlock(t *testing.T) {
+	// register 2 lies in a gap and is not answered, so no shorter block works.
+	// The second block is fine and has to stay a block.
+	d := newTestBlockDevice(10, 2,
+		newTestOp(VoltageL1, 1),
+		newTestOp(VoltageL2, 3),
+		newTestOp(CurrentL1, 20),
+		newTestOp(CurrentL2, 21),
+	)
+	client := &silentClient{testClient: newTestClient(nil), maxLen: 100, unknown: map[uint16]bool{2: true}}
+
+	_, res := queryUntilOK(t, d, client, maxBlockTimeouts)
+	assert.Equal(t, map[Measurement]float64{VoltageL1: 1, VoltageL2: 3, CurrentL1: 20, CurrentL2: 21}, values(res))
+	assert.Zero(t, d.blockLimit)
+
+	client.requests = 0
+	_, _ = queryUntilOK(t, d, client, 1)
+	assert.Equal(t, 3, client.requests)
+}
+
+func TestQueryKeepsBlocksWhenOffline(t *testing.T) {
+	d := newTestBlockDevice(10, 0, newTestOp(VoltageL1, 1), newTestOp(VoltageL2, 2))
+	client := &silentClient{testClient: newTestClient(nil), maxLen: 100, offline: true}
+
+	// a device that is off must not lose its blocks, however long it takes
+	for range 5 * maxBlockTimeouts {
+		_, err := d.Query(client)
+		assert.Error(t, err)
+	}
+	assert.Zero(t, d.blockLimit)
+	assert.Empty(t, d.single)
+
+	client.offline = false
+	client.requests = 0
+	_, res := queryUntilOK(t, d, client, 1)
+	assert.Len(t, res, 2)
+	assert.Equal(t, 1, client.requests)
+}
+
+func TestQueryKeepsBlocksAfterGlitches(t *testing.T) {
+	d := newTestBlockDevice(10, 0, newTestOp(VoltageL1, 1), newTestOp(VoltageL2, 2))
+	client := newTestClient(nil)
+
+	// fewer than maxBlockTimeouts in a row never change the blocks, no matter how often
+	for range 10 {
+		client.errors[1] = errors.New("serial: timeout")
+		for range maxBlockTimeouts - 1 {
+			_, err := d.Query(client)
+			assert.Error(t, err)
+		}
+		delete(client.errors, 1)
+		_, err := d.Query(client)
+		assert.NoError(t, err)
+	}
+	assert.Zero(t, d.blockLimit)
+	assert.Empty(t, d.single)
+}
+
 // identityClient serves fixed responses by start address
 type identityClient struct {
 	testClient
@@ -332,7 +494,7 @@ func TestQueryReadsIdentityOnce(t *testing.T) {
 		data:       map[uint16][]byte{0x1000: {0x12, 0x34}, 0x2000: {0x03, 0x01}},
 	}
 
-	// the identity is read before the first query, a timeout does not fail the query
+	// the identity is read with the first query, a timeout does not fail the query
 	res, err := d.Query(client)
 	assert.NoError(t, err)
 	assert.Len(t, res, 1)
@@ -367,6 +529,32 @@ func TestQueryIdentityRejected(t *testing.T) {
 	}
 	assert.Equal(t, 1, client.reads[0x1000])
 	assert.Equal(t, "", d.Descriptor().Serial)
+}
+
+func TestQueryReadsIdentityOfLateDevice(t *testing.T) {
+	d := newDevice("test", &testIdentityProducer{testProducer{ops: []Operation{newTestOp(VoltageL1, 1)}}})
+	client := &identityClient{
+		testClient: *newTestClient(map[uint16]error{
+			1:      errors.New("serial: timeout"),
+			0x1000: errors.New("serial: timeout"),
+			0x2000: errors.New("serial: timeout"),
+		}),
+		data: map[uint16][]byte{0x1000: {0x12, 0x34}, 0x2000: {0x03, 0x01}},
+	}
+
+	// the device is off for longer than the identity would be retried
+	for range 5 * maxOpFailures {
+		_, err := d.Query(client)
+		assert.Error(t, err)
+	}
+	assert.Zero(t, client.reads[0x1000], "no tries are used up while the device is off")
+
+	// the identity is read as soon as the device answers
+	clear(client.errors)
+	_, err := d.Query(client)
+	assert.NoError(t, err)
+	assert.Equal(t, "1234", d.Descriptor().Serial)
+	assert.Equal(t, "0301", d.Descriptor().Version)
 }
 
 func TestQueryIdentityGivesUpAfterTimeouts(t *testing.T) {
