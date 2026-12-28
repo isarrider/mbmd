@@ -32,6 +32,7 @@ type Producer interface {
 // BlockProducer is implemented by producers whose devices can read several
 // consecutive registers in a single request. Operations are then combined into
 // blocks. If the device rejects a block, its operations are read on their own.
+// If it does not answer reads of that length, the blocks are shortened.
 type BlockProducer interface {
 	// MaxBlockLen returns the maximum number of registers read in one request
 	MaxBlockLen() uint16
@@ -42,8 +43,8 @@ type BlockProducer interface {
 }
 
 // IdentityProducer is implemented by producers that can read device details
-// like the serial number or firmware version. They are read once, on the
-// first query of the device.
+// like the serial number or firmware version. They are read once, after
+// the first successful query of the device.
 type IdentityProducer interface {
 	Identity() []IdentityOperation
 }
