@@ -494,7 +494,7 @@ func TestQueryReadsIdentityOnce(t *testing.T) {
 		data:       map[uint16][]byte{0x1000: {0x12, 0x34}, 0x2000: {0x03, 0x01}},
 	}
 
-	// the identity is read before the first query, a timeout does not fail the query
+	// the identity is read with the first query, a timeout does not fail the query
 	res, err := d.Query(client)
 	assert.NoError(t, err)
 	assert.Len(t, res, 1)
@@ -529,6 +529,32 @@ func TestQueryIdentityRejected(t *testing.T) {
 	}
 	assert.Equal(t, 1, client.reads[0x1000])
 	assert.Equal(t, "", d.Descriptor().Serial)
+}
+
+func TestQueryReadsIdentityOfLateDevice(t *testing.T) {
+	d := newDevice("test", &testIdentityProducer{testProducer{ops: []Operation{newTestOp(VoltageL1, 1)}}})
+	client := &identityClient{
+		testClient: *newTestClient(map[uint16]error{
+			1:      errors.New("serial: timeout"),
+			0x1000: errors.New("serial: timeout"),
+			0x2000: errors.New("serial: timeout"),
+		}),
+		data: map[uint16][]byte{0x1000: {0x12, 0x34}, 0x2000: {0x03, 0x01}},
+	}
+
+	// the device is off for longer than the identity would be retried
+	for range 5 * maxOpFailures {
+		_, err := d.Query(client)
+		assert.Error(t, err)
+	}
+	assert.Zero(t, client.reads[0x1000], "no tries are used up while the device is off")
+
+	// the identity is read as soon as the device answers
+	clear(client.errors)
+	_, err := d.Query(client)
+	assert.NoError(t, err)
+	assert.Equal(t, "1234", d.Descriptor().Serial)
+	assert.Equal(t, "0301", d.Descriptor().Version)
 }
 
 func TestQueryIdentityGivesUpAfterTimeouts(t *testing.T) {

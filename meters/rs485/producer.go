@@ -43,8 +43,8 @@ type BlockProducer interface {
 }
 
 // IdentityProducer is implemented by producers that can read device details
-// like the serial number or firmware version. They are read once, on the
-// first query of the device.
+// like the serial number or firmware version. They are read once, after
+// the first successful query of the device.
 type IdentityProducer interface {
 	Identity() []IdentityOperation
 }

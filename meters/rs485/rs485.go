@@ -42,7 +42,7 @@ type RS485 struct {
 	blockLimit    uint16 // longest read the device was found to answer, 0 if not limited
 	limiting      bool   // blocks were just shortened and the new plan has not completed yet
 
-	identity []IdentityOperation // identity operations not read yet, nil before the first query
+	identity []IdentityOperation // identity operations not read yet, nil before the first successful query
 	mu       sync.Mutex          // guards details, which Descriptor reads from other goroutines
 	details  meters.DeviceDescriptor
 }
@@ -137,6 +137,8 @@ func (d *RS485) Descriptor() meters.DeviceDescriptor {
 // identify reads the device details of an IdentityProducer. Operations that
 // succeed or that the device rejects are not read again, operations that fail
 // for other reasons are retried on the next query, up to maxOpFailures times.
+// It is called after successful queries only, so a device that is off does not
+// use up these tries.
 func (d *RS485) identify(client modbus.Client) {
 	if d.identity == nil {
 		ip, ok := d.producer.(IdentityProducer)
@@ -351,8 +353,6 @@ func (d *RS485) buildPlan() []block {
 func (d *RS485) Query(client modbus.Client) (res []meters.MeasurementResult, err error) {
 	res = make([]meters.MeasurementResult, 0)
 
-	d.identify(client)
-
 	if d.plan == nil {
 		d.plan = d.buildPlan()
 		d.next = 0
@@ -412,6 +412,11 @@ func (d *RS485) Query(client modbus.Client) (res []meters.MeasurementResult, err
 	}
 
 	d.limiting = false
+
+	// The device answered, so now is the time to ask for its details. Asking earlier
+	// would use up the tries while the device is still off, e.g. after a power cut,
+	// and its details would be missing until mbmd is restarted.
+	d.identify(client)
 
 	return res, nil
 }
