@@ -334,7 +334,7 @@ func (d *RS485) Query(client modbus.Client) (res []meters.MeasurementResult, err
 // A missing answer usually means that the device is off or that the bus was
 // disturbed, and then the blocks must stay as they are. So nothing happens until
 // the same block went unanswered maxBlockTimeouts times in a row, and only if the
-// device answers the block's first operation read on its own.
+// device is found to ignore it, see ignores.
 func (d *RS485) limitBlocks(client modbus.Client, b block, err error) bool {
 	if len(b.ops) < 2 {
 		return d.skipUnanswered(client, b.ops[0], err)
@@ -347,9 +347,7 @@ func (d *RS485) limitBlocks(client modbus.Client, b block, err error) bool {
 		return false
 	}
 
-	// Is the device there at all? A late answer to the long read also ends up here:
-	// it has the wrong size for this read, which then fails, and nothing is changed.
-	if _, err := d.QueryOp(client, b.ops[0]); err != nil {
+	if !d.ignores(client, b) {
 		return false
 	}
 
@@ -418,21 +416,43 @@ func (d *RS485) reject(b block, err error) {
 	log.Printf("device %s: %s is not supported, no longer reading it until restart: %v", d.name(), describeOp(op), err)
 }
 
+// ignores returns true if the device is alive but does not answer the block. It is
+// called after the block went unanswered.
+func (d *RS485) ignores(client modbus.Client, b block) bool {
+	// Is the device there at all? Ask for the register that is also used to detect the
+	// device, since every register of the block may be unknown to it. A late answer to
+	// the block also ends up here: it usually has the wrong size, so this read fails
+	// and nothing is changed.
+	probe := d.producer.Probe()
+	if probe.FuncCode == 0 {
+		// not all producers support Probe
+		probe = b.ops[0]
+	}
+
+	if len(b.ops) == 1 && keyOf(probe) == keyOf(b.ops[0]) {
+		return false // nothing else to ask for
+	}
+
+	if _, err := d.QueryOp(client, probe); err != nil {
+		return false
+	}
+
+	// The device may have come back just now, so give the block another chance.
+	_, err := d.queryBlock(client, b)
+
+	return err != nil && !isRejected(err)
+}
+
 // skipUnanswered handles an operation read on its own that the device did not
 // answer. It returns true if the device is alive but ignores this operation, which
 // is then no longer read. Otherwise a single unsupported register would keep the
 // whole device offline.
 //
-// As in limitBlocks, this takes maxBlockTimeouts missing answers in a row and an
-// answer to a different read, which rules out a device that is off.
+// As in limitBlocks, this takes maxBlockTimeouts missing answers in a row and a
+// device that is found to ignore the operation, see ignores.
 func (d *RS485) skipUnanswered(client modbus.Client, op Operation, err error) bool {
 	// the device did answer, e.g. that it is busy
 	if !isUnanswered(err) {
-		return false
-	}
-
-	probe := d.producer.Probe()
-	if probe.FuncCode == 0 || (probe.FuncCode == op.FuncCode && probe.OpCode == op.OpCode) {
 		return false
 	}
 
@@ -451,7 +471,7 @@ func (d *RS485) skipUnanswered(client modbus.Client, op Operation, err error) bo
 		return false
 	}
 
-	if _, err := d.QueryOp(client, probe); err != nil {
+	if !d.ignores(client, block{funcCode: op.FuncCode, start: op.OpCode, length: op.ReadLen, ops: []Operation{op}}) {
 		return false
 	}
 
