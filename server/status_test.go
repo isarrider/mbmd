@@ -28,6 +28,10 @@ func TestStatusShowsDeviceDetails(t *testing.T) {
 
 	var res struct{ Meters []map[string]any }
 	assert.Eventually(t, func() bool {
+		// decode into an empty slice, json.Unmarshal would merge into the maps of the
+		// previous try and mix up the details of two devices
+		res.Meters = nil
+
 		b, err := json.Marshal(s)
 		assert.NoError(t, err)
 		assert.NoError(t, json.Unmarshal(b, &res))
