@@ -164,12 +164,12 @@ func TestQuerySkipsUnansweredRegister(t *testing.T) {
 			assert.Equal(t, maxBlockTimeouts-1, failed)
 			assert.Equal(t, map[Measurement]float64{VoltageL1: 1, CurrentL1: 4}, values(res))
 			assert.Len(t, d.disabled, 2)
-			assert.Equal(t, maxBlockTimeouts, client.reads[2])
-			assert.Equal(t, maxBlockTimeouts, client.reads[3])
+			assert.Equal(t, maxBlockTimeouts+1, client.reads[2])
+			assert.Equal(t, maxBlockTimeouts+1, client.reads[3])
 
 			_, res = queryUntilOK(t, d, client, 1)
 			assert.Len(t, res, 2)
-			assert.Equal(t, maxBlockTimeouts, client.reads[2])
+			assert.Equal(t, maxBlockTimeouts+1, client.reads[2])
 		})
 	}
 }
@@ -453,6 +453,65 @@ func TestQueryKeepsBlocksAfterGlitches(t *testing.T) {
 	}
 	assert.Zero(t, d.blockLimit)
 	assert.Empty(t, d.single)
+}
+
+func TestQuerySkipsUnansweredRange(t *testing.T) {
+	// no register of the second block is answered, not even the first one
+	d := newTestBlockDevice(10, 0,
+		newTestOp(VoltageL1, 1),
+		newTestOp(VoltageL2, 2),
+		newTestOp(CurrentL1, 20),
+		newTestOp(CurrentL2, 21),
+		newTestOp(CurrentL3, 22),
+	)
+	client := &silentClient{
+		testClient: newTestClient(nil),
+		maxLen:     100,
+		unknown:    map[uint16]bool{20: true, 21: true, 22: true},
+	}
+
+	// solved within the tries the handler makes before the device goes offline
+	_, res := queryUntilOK(t, d, client, maxBlockTimeouts)
+	assert.Equal(t, map[Measurement]float64{VoltageL1: 1, VoltageL2: 2}, values(res))
+	assert.Len(t, d.disabled, 3)
+	assert.Zero(t, d.blockLimit)
+
+	// the first block is still read at once
+	client.requests = 0
+	_, _ = queryUntilOK(t, d, client, 1)
+	assert.Equal(t, 1, client.requests)
+}
+
+// returningClient is off for a number of reads
+type returningClient struct {
+	*testClient
+	off int
+}
+
+func (c *returningClient) ReadHoldingRegisters(address, quantity uint16) ([]byte, error) {
+	if c.off > 0 {
+		c.off--
+		return nil, errors.New("serial: timeout")
+	}
+	return c.testClient.ReadHoldingRegisters(address, quantity)
+}
+
+func TestQueryKeepsPlanWhenDeviceReturns(t *testing.T) {
+	// the device comes back at any point, in particular between the last missing
+	// answer and the check whether the device is there
+	for off := range 5 * maxBlockTimeouts {
+		blocks := newTestBlockDevice(10, 0, newTestOp(VoltageL1, 1), newTestOp(VoltageL2, 2))
+		_, res := queryUntilOK(t, blocks, &returningClient{newTestClient(nil), off}, off+1)
+		assert.Len(t, res, 2)
+		assert.Zero(t, blocks.blockLimit, "off for %d reads", off)
+		assert.Empty(t, blocks.single, "off for %d reads", off)
+
+		single := newTestDevice(newTestOp(VoltageL1, 1), newTestOp(VoltageL2, 2))
+		single.plan, single.next = single.buildPlan(), 1
+		_, res = queryUntilOK(t, single, &returningClient{newTestClient(nil), off}, off+1)
+		assert.Len(t, res, 2)
+		assert.Empty(t, single.disabled, "off for %d reads", off)
+	}
 }
 
 // identityClient serves fixed responses by start address
