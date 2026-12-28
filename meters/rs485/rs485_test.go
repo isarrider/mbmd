@@ -134,21 +134,60 @@ func TestQueryResetsFailuresOnSuccess(t *testing.T) {
 }
 
 func TestQueryFailsOnTransientError(t *testing.T) {
-	for name, err := range map[string]error{
-		"timeout": errors.New("serial: timeout"),
-		"busy":    &modbus.Error{FunctionCode: 0x83, ExceptionCode: modbus.ExceptionCodeServerDeviceBusy},
-	} {
-		d := newTestDevice(newTestOp(VoltageL1, 1), newTestOp(VoltageL2, 2))
-		client := newTestClient(map[uint16]error{2: err})
+	d := newTestDevice(newTestOp(VoltageL1, 1), newTestOp(VoltageL2, 2))
+	client := newTestClient(map[uint16]error{
+		2: &modbus.Error{FunctionCode: 0x83, ExceptionCode: modbus.ExceptionCodeServerDeviceBusy},
+	})
 
-		// transient errors fail the query like before, so the handler retries
-		// and eventually marks the device offline
-		for i := 0; i < 2*maxOpFailures; i++ {
-			_, qerr := d.Query(client)
-			assert.Error(t, qerr, name)
-		}
-		assert.Empty(t, d.disabled, name)
+	// a busy device fails the query like before, so the handler retries
+	// and eventually marks the device offline
+	for range 2 * maxOpFailures {
+		_, err := d.Query(client)
+		assert.Error(t, err)
 	}
+	assert.Empty(t, d.disabled)
+}
+
+func TestQuerySkipsUnansweredRegister(t *testing.T) {
+	for name, noAnswer := range map[string]error{
+		"timeout": errors.New("serial: timeout"),
+		"gateway": &modbus.Error{FunctionCode: 0x83, ExceptionCode: modbus.ExceptionCodeGatewayTargetDeviceFailedToRespond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newTestDevice(newTestOp(VoltageL1, 1), newTestOp(VoltageL2, 2), newTestOp(VoltageL3, 3), newTestOp(CurrentL1, 4))
+			client := newTestClient(map[uint16]error{2: noAnswer, 3: noAnswer})
+
+			// both registers are skipped within the tries the handler makes, the
+			// others are still read
+			failed, res := queryUntilOK(t, d, client, maxBlockTimeouts)
+			assert.Equal(t, maxBlockTimeouts-1, failed)
+			assert.Equal(t, map[Measurement]float64{VoltageL1: 1, CurrentL1: 4}, values(res))
+			assert.Len(t, d.disabled, 2)
+			assert.Equal(t, maxBlockTimeouts, client.reads[2])
+			assert.Equal(t, maxBlockTimeouts, client.reads[3])
+
+			_, res = queryUntilOK(t, d, client, 1)
+			assert.Len(t, res, 2)
+			assert.Equal(t, maxBlockTimeouts, client.reads[2])
+		})
+	}
+}
+
+func TestQueryKeepsRegistersWhenOffline(t *testing.T) {
+	d := newTestDevice(newTestOp(VoltageL1, 1), newTestOp(VoltageL2, 2))
+	client := newTestClient(nil)
+
+	// the device goes off after the first register was read, so the query keeps
+	// failing on the second one
+	d.next = 1
+	d.plan = d.buildPlan()
+	client.errors[1] = errors.New("serial: timeout")
+	client.errors[2] = errors.New("serial: timeout")
+	for range 5 * maxBlockTimeouts {
+		_, err := d.Query(client)
+		assert.Error(t, err)
+	}
+	assert.Empty(t, d.disabled)
 }
 
 func TestQueryAllRegistersRejected(t *testing.T) {

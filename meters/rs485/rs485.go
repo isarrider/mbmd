@@ -288,7 +288,8 @@ func (d *RS485) Query(client modbus.Client) (res []meters.MeasurementResult, err
 	//
 	// Some devices do not reject a read that is too long, they stay silent. If a
 	// block goes unanswered repeatedly while the device answers shorter reads,
-	// the blocks are shortened, see limitBlocks.
+	// the blocks are shortened, see limitBlocks. A single register that is never
+	// answered is skipped, see skipUnanswered.
 	plan := d.plan
 	for range plan {
 		if d.next >= len(plan) {
@@ -336,7 +337,7 @@ func (d *RS485) Query(client modbus.Client) (res []meters.MeasurementResult, err
 // device answers the block's first operation read on its own.
 func (d *RS485) limitBlocks(client modbus.Client, b block, err error) bool {
 	if len(b.ops) < 2 {
-		return false
+		return d.skipUnanswered(client, b.ops[0], err)
 	}
 
 	// While the blocks are being shortened, the device is known to be alive and to
@@ -417,6 +418,52 @@ func (d *RS485) reject(b block, err error) {
 	log.Printf("device %s: %s is not supported, no longer reading it until restart: %v", d.name(), describeOp(op), err)
 }
 
+// skipUnanswered handles an operation read on its own that the device did not
+// answer. It returns true if the device is alive but ignores this operation, which
+// is then no longer read. Otherwise a single unsupported register would keep the
+// whole device offline.
+//
+// As in limitBlocks, this takes maxBlockTimeouts missing answers in a row and an
+// answer to a different read, which rules out a device that is off.
+func (d *RS485) skipUnanswered(client modbus.Client, op Operation, err error) bool {
+	// the device did answer, e.g. that it is busy
+	if !isUnanswered(err) {
+		return false
+	}
+
+	probe := d.producer.Probe()
+	if probe.FuncCode == 0 || (probe.FuncCode == op.FuncCode && probe.OpCode == op.OpCode) {
+		return false
+	}
+
+	d.blockTimeouts++
+
+	// The device is known to ignore some reads and there may be many more, so don't
+	// leave the retries to the handler, which would mark the device offline each time.
+	for d.limiting && d.blockTimeouts < maxBlockTimeouts {
+		if _, err := d.QueryOp(client, op); err == nil || !isUnanswered(err) {
+			return false
+		}
+		d.blockTimeouts++
+	}
+
+	if d.blockTimeouts < maxBlockTimeouts {
+		return false
+	}
+
+	if _, err := d.QueryOp(client, probe); err != nil {
+		return false
+	}
+
+	d.disabled[keyOf(op)] = true
+	d.plan = nil
+	d.blockTimeouts = 0
+	d.limiting = true
+	log.Printf("device %s: %s is not answered, no longer reading it until restart: %v", d.name(), describeOp(op), err)
+
+	return true
+}
+
 func registerType(funcCode uint8) string {
 	if funcCode == ReadInputReg {
 		return "input"
@@ -445,4 +492,15 @@ func isRejected(err error) bool {
 	default:
 		return false
 	}
+}
+
+// isUnanswered returns true if there was no answer from the device. This includes
+// a gateway reporting that the device behind it did not answer.
+func isUnanswered(err error) bool {
+	var mbErr *modbus.Error
+	if !errors.As(err, &mbErr) {
+		return true
+	}
+
+	return mbErr.ExceptionCode == modbus.ExceptionCodeGatewayTargetDeviceFailedToRespond
 }
