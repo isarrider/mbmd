@@ -21,6 +21,11 @@ const (
 // operation before the operation is no longer read
 const maxOpFailures = 3
 
+// maxBlockTimeouts is the number of consecutive times a block may go unanswered
+// before the device is checked for not answering reads of that length. It equals
+// the number of tries the handler makes before it marks a device offline.
+const maxBlockTimeouts = 3
+
 // RS485 implements meters.Device
 type RS485 struct {
 	typ      string
@@ -30,7 +35,11 @@ type RS485 struct {
 	next     int     // index of the next block in plan
 	failures map[opKey]int
 	disabled map[opKey]bool // operations the device does not support
-	single   map[opKey]bool // operations from rejected blocks, read on their own
+	single   map[opKey]bool // operations from rejected or unanswered blocks, read on their own
+
+	blockTimeouts int    // consecutive times the current block went unanswered
+	blockLimit    uint16 // longest read the device was found to answer, 0 if not limited
+	limiting      bool   // blocks were just shortened and the new plan has not completed yet
 }
 
 // opKey identifies an operation independent of its transform
@@ -193,6 +202,11 @@ func (d *RS485) buildPlan() []block {
 	var maxLen, maxGap uint16
 	if bp, ok := d.producer.(BlockProducer); ok {
 		maxLen, maxGap = bp.MaxBlockLen(), bp.MaxBlockGap()
+
+		// the device may answer less than the producer declares, see limitBlocks
+		if d.blockLimit > 0 {
+			maxLen = min(maxLen, d.blockLimit)
+		}
 	}
 
 	var plan []block
@@ -271,6 +285,10 @@ func (d *RS485) Query(client modbus.Client) (res []meters.MeasurementResult, err
 	// because it does not support the register, the operation is skipped and
 	// the remaining operations are read. After maxOpFailures consecutive
 	// rejections the operation is no longer read.
+	//
+	// Some devices do not reject a read that is too long, they stay silent. If a
+	// block goes unanswered repeatedly while the device answers shorter reads,
+	// the blocks are shortened, see limitBlocks.
 	plan := d.plan
 	for range plan {
 		if d.next >= len(plan) {
@@ -281,9 +299,15 @@ func (d *RS485) Query(client modbus.Client) (res []meters.MeasurementResult, err
 		m, err := d.queryBlock(client, b)
 		if err != nil {
 			if !isRejected(err) {
+				if d.limitBlocks(client, b, err) {
+					// start over with the shorter blocks. This ends, since every
+					// step shortens the blocks or splits one for good.
+					return d.Query(client)
+				}
 				return res, err
 			}
 
+			d.blockTimeouts = 0
 			d.reject(b, err)
 			d.next++
 			continue
@@ -293,11 +317,76 @@ func (d *RS485) Query(client modbus.Client) (res []meters.MeasurementResult, err
 			delete(d.failures, keyOf(op))
 		}
 
+		d.blockTimeouts = 0
 		d.next++
 		res = append(res, m...)
 	}
 
+	d.limiting = false
+
 	return res, nil
+}
+
+// limitBlocks handles a block the device did not answer. It returns true if the
+// device turned out to answer shorter reads only and the plan was changed.
+//
+// A missing answer usually means that the device is off or that the bus was
+// disturbed, and then the blocks must stay as they are. So nothing happens until
+// the same block went unanswered maxBlockTimeouts times in a row, and only if the
+// device answers the block's first operation read on its own.
+func (d *RS485) limitBlocks(client modbus.Client, b block, err error) bool {
+	if len(b.ops) < 2 {
+		return false
+	}
+
+	// While the blocks are being shortened, the device is known to be alive and to
+	// ignore some reads, so don't wait for repeated failures of every single block.
+	d.blockTimeouts++
+	if d.blockTimeouts < maxBlockTimeouts && !d.limiting {
+		return false
+	}
+
+	// Is the device there at all? A late answer to the long read also ends up here:
+	// it has the wrong size for this read, which then fails, and nothing is changed.
+	if _, err := d.QueryOp(client, b.ops[0]); err != nil {
+		return false
+	}
+
+	// Halve the length until the device answers. ops are sorted by address, so the
+	// shorter block consists of the first operations that fit.
+	for limit := b.length / 2; ; limit /= 2 {
+		short := block{funcCode: b.funcCode, start: b.start}
+		for _, op := range b.ops {
+			end := uint32(op.OpCode) + uint32(op.ReadLen) - uint32(b.start)
+			if end > uint32(limit) {
+				break
+			}
+			short.ops = append(short.ops, op)
+			short.length = max(short.length, uint16(end))
+		}
+
+		// Nothing left to combine. The reason may be this block only, e.g. a register
+		// in a gap the device does not know, so leave the other blocks alone.
+		if len(short.ops) < 2 {
+			for _, op := range b.ops {
+				d.single[keyOf(op)] = true
+			}
+			log.Printf("device %s: %s are not answered in one read, reading the %d values one at a time: %v", d.name(), b, len(b.ops), err)
+			break
+		}
+
+		if _, serr := d.queryBlock(client, short); serr == nil {
+			d.blockLimit = limit
+			log.Printf("device %s: %s are not answered in one read, reading at most %d registers at once: %v", d.name(), b, limit, err)
+			break
+		}
+	}
+
+	d.plan = nil
+	d.blockTimeouts = 0
+	d.limiting = true
+
+	return true
 }
 
 // reject handles a block the device rejected. A block with several operations
