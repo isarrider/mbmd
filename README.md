@@ -280,7 +280,9 @@ Legend: `+` supported, `-` not available, `(+)` only one energy direction
   What `Sum` (total energy) contains depends on the meter's calculation method
   (combination code): 1 = import, 2 = export, 3 = import + export, 4 = import − export,
   5 = netting (DS100-00B and -00B-R from model year 2024 on). With 4 or 5, `Sum` turns negative once
-  export exceeds import. `Import` and `Export` are always the separate counters.
+  export exceeds import. With 1 to 4, `Import` and `Export` add up each phase on its own. With 5 the
+  phases are offset against each other first, and only the balance counts: one hour of 15 kW import on
+  L1 and 10 kW export on each of L2 and L3 gives 0 kWh `Import` and 5 kWh `Export`, instead of 15 and 20.
   Currents are signed and follow the direction of active power, so they read negative while exporting.
 - **B+G e-tech WS100**: Cheap and small (1TE), 1P MID meter.
 - **Bernecker (BE) MPM3PM**: Compact (4TE) three phase meter.
